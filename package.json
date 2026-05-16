@@ -1,0 +1,28 @@
+{
+  "name": "extrapi",
+  "version": "1.0.0",
+  "description": "MCP server that extracts API endpoints from any web app via Playwright session recording",
+  "main": "dist/index.js",
+  "type": "module",
+  "bin": {
+    "extrapi": "dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js"
+  },
+  "keywords": ["mcp", "playwright", "api-extraction"],
+  "author": "Youssef Kritet",
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "playwright": "^1.60.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^25.8.0",
+    "tsx": "^4.22.0",
+    "typescript": "^6.0.3"
+  }
+}
