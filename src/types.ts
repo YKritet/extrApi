@@ -21,10 +21,8 @@ export interface ApiEndpoint {
   requestHeaders: Record<string, string>;
   requestBody: unknown | null;
   responseStatus: number;
-  responseHeaders: Record<string, string>;
   responseBody: unknown | null;
   count: number;
-  examples: Array<{ request: CapturedRequest; response: CapturedResponse }>;
 }
 
 export interface SessionState {

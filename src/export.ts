@@ -7,16 +7,13 @@ interface OpenApiSpec {
   paths: Record<string, Record<string, unknown>>;
 }
 
-function inferSchema(value: unknown): Record<string, unknown> {
+export function inferSchema(value: unknown): Record<string, unknown> {
   if (value === null) return { type: "null" };
-  if (typeof value === "string") return { type: "string", example: value };
-  if (typeof value === "number") return { type: "number", example: value };
-  if (typeof value === "boolean") return { type: "boolean", example: value };
+  if (typeof value === "string") return { type: "string" };
+  if (typeof value === "number") return { type: "number" };
+  if (typeof value === "boolean") return { type: "boolean" };
   if (Array.isArray(value)) {
-    return {
-      type: "array",
-      items: value.length > 0 ? inferSchema(value[0]) : {},
-    };
+    return { type: "array", items: value.length > 0 ? inferSchema(value[0]) : {} };
   }
   if (typeof value === "object") {
     const properties: Record<string, unknown> = {};
@@ -60,8 +57,8 @@ export function buildOpenApiSpec(
   for (const ep of endpoints.values()) {
     // Normalize path for OpenAPI (replace numeric segments with {id})
     const openApiPath = ep.pathname
-      .replace(/\/\d+/g, "/{id}")
-      .replace(/\/[0-9a-f-]{36}/gi, "/{uuid}");
+      .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "/{uuid}")
+      .replace(/\/\d+/g, "/{id}");
 
     if (!paths[openApiPath]) paths[openApiPath] = {};
 
@@ -126,6 +123,95 @@ export function buildOpenApiSpec(
       ? { components: { securitySchemes: allSecuritySchemes } }
       : {}),
   } as OpenApiSpec;
+}
+
+// ─── LLM tool definitions ──────────────────────────────────────────────────────
+
+// A single observed operation expressed as an LLM function-calling tool.
+// Shape is compatible with Anthropic/OpenAI tool schemas: name + description +
+// a JSON-Schema `input_schema`. `method` and `pathTemplate` let a caller
+// reconstruct the request (see replay_request).
+export interface LlmTool {
+  name: string;
+  description: string;
+  method: string;
+  pathTemplate: string;
+  input_schema: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required: string[];
+  };
+}
+
+// Derive a stable, snake_case tool name from an HTTP verb and a normalized path.
+// GET /api/users            -> get_api_users
+// GET /api/posts/{id}       -> get_api_posts_by_id
+// POST /api/login           -> post_api_login
+// GET /                     -> get_root
+export function toToolName(method: string, pathTemplate: string): string {
+  const segments = pathTemplate.split("/").filter(Boolean);
+  const parts = segments.map((seg) => {
+    const param = seg.match(/^\{(.+)\}$/);
+    if (param) return `by_${param[1]}`;
+    return seg.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  });
+  const slug = parts.join("_").replace(/_+/g, "_").replace(/^_|_$/g, "");
+  return `${method.toLowerCase()}_${slug || "root"}`;
+}
+
+// Convert captured endpoints into LLM-callable tool definitions. Path params
+// become required string inputs, query params optional strings, and a JSON
+// request body (for POST/PUT/PATCH) becomes a required `body` object whose
+// schema is inferred from the captured payload.
+export function buildToolDefinitions(endpoints: Map<string, ApiEndpoint>): LlmTool[] {
+  const tools: LlmTool[] = [];
+  const used = new Set<string>();
+
+  for (const ep of endpoints.values()) {
+    const pathTemplate = ep.pathname
+      .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "/{uuid}")
+      .replace(/\/\d+/g, "/{id}");
+
+    let name = toToolName(ep.method, pathTemplate);
+    // Disambiguate collisions (e.g. /{id} and /{uuid} both after normalization).
+    if (used.has(name)) {
+      let i = 2;
+      while (used.has(`${name}_${i}`)) i++;
+      name = `${name}_${i}`;
+    }
+    used.add(name);
+
+    const properties: Record<string, unknown> = {};
+    const required: string[] = [];
+
+    const pathParams = pathTemplate.match(/\{[^}]+\}/g) ?? [];
+    for (const p of pathParams) {
+      const paramName = p.slice(1, -1);
+      properties[paramName] = { type: "string", description: `Path parameter ${p}` };
+      required.push(paramName);
+    }
+
+    for (const [key, example] of Object.entries(ep.queryParams)) {
+      properties[key] = { type: "string", description: `Query parameter`, example };
+    }
+
+    const method = ep.method.toLowerCase();
+    if (ep.requestBody !== null && ["post", "put", "patch"].includes(method)) {
+      properties["body"] = inferSchema(ep.requestBody);
+      required.push("body");
+    }
+
+    const seen = ep.count > 1 ? ` (observed ${ep.count}x)` : "";
+    tools.push({
+      name,
+      description: `${ep.method} ${pathTemplate} -> ${ep.responseStatus}${seen}`,
+      method: ep.method,
+      pathTemplate,
+      input_schema: { type: "object", properties, required },
+    });
+  }
+
+  return tools;
 }
 
 export function buildCurlSnippets(

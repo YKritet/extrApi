@@ -3,3 +3,4 @@ dist/
 *.js.map
 .env
 api-spec.json
+.claude/state/

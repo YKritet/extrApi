@@ -21,7 +21,9 @@ export const state: SessionState = {
 
 function endpointKey(method: string, pathname: string): string {
   // Normalize path params: /users/123/posts/456 -> /users/{id}/posts/{id}
-  const normalized = pathname.replace(/\/\d+/g, "/{id}").replace(/\/[0-9a-f-]{36}/gi, "/{uuid}");
+  const normalized = pathname
+    .replace(/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "/{uuid}")
+    .replace(/\/\d+/g, "/{id}");
   return `${method.toUpperCase()} ${normalized}`;
 }
 
@@ -121,13 +123,13 @@ export async function startCapture(): Promise<void> {
 
     if (existing) {
       existing.count++;
-      if (existing.examples.length < 3) {
-        existing.examples.push({ request: captured, response });
-      }
     } else {
       const url = new URL(captured.url);
       const queryParams: Record<string, string> = {};
       url.searchParams.forEach((v, k) => { queryParams[k] = v; });
+
+      const rawReqBody = captured.body ? captured.body.slice(0, 4096) : null;
+      const rawResBody = response.body ? response.body.slice(0, 4096) : null;
 
       state.endpoints.set(key, {
         method: captured.method,
@@ -135,15 +137,46 @@ export async function startCapture(): Promise<void> {
         pathname: captured.pathname,
         queryParams,
         requestHeaders: captured.headers,
-        requestBody: parseBody(captured.body),
+        requestBody: parseBody(rawReqBody),
         responseStatus: response.status,
-        responseHeaders: response.headers,
-        responseBody: parseBody(response.body),
+        responseBody: parseBody(rawResBody),
         count: 1,
-        examples: [{ request: captured, response }],
       });
     }
   });
+}
+
+export async function navigate(url: string): Promise<string> {
+  if (!state.page) throw new Error("No active session.");
+  await state.page.goto(url, { waitUntil: "domcontentloaded" });
+  await state.page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
+  return state.page.url();
+}
+
+export async function click(selector: string): Promise<string> {
+  if (!state.page) throw new Error("No active session.");
+  await state.page.locator(selector).first().click();
+  await state.page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
+  return state.page.url();
+}
+
+export async function fill(selector: string, value: string): Promise<void> {
+  if (!state.page) throw new Error("No active session.");
+  await state.page.locator(selector).first().fill(value);
+}
+
+export async function pressKey(key: string): Promise<void> {
+  if (!state.page) throw new Error("No active session.");
+  await state.page.keyboard.press(key);
+  await state.page.waitForLoadState("networkidle", { timeout: 3000 }).catch(() => {});
+}
+
+export async function getSnapshot(): Promise<string> {
+  if (!state.page) throw new Error("No active session.");
+  const url = state.page.url();
+  const aria = await state.page.ariaSnapshot();
+  const trimmed = aria.length > 3000 ? aria.slice(0, 3000) + `\n...(${aria.length - 3000} chars truncated)` : aria;
+  return `[${url}]\n${trimmed}`;
 }
 
 export async function stopCapture(): Promise<number> {

@@ -2,8 +2,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { openSession, startCapture, stopCapture, extractSession, closeSession, state } from "./session.js";
-import { buildOpenApiSpec, buildCurlSnippets } from "./export.js";
+import { openSession, navigate, click, fill, pressKey, getSnapshot, startCapture, stopCapture, extractSession, closeSession, state } from "./session-cdp.js";
+import { buildOpenApiSpec, buildToolDefinitions } from "./export.js";
 
 const server = new McpServer({
   name: "extrapi",
@@ -14,22 +14,90 @@ const server = new McpServer({
 server.registerTool(
   "open_session",
   {
-    description:
-      "Open a browser window pointing at the given URL. If the app requires login, the browser stays open so you can log in manually. Call start_capture before or after logging in.",
+    description: "Open browser at URL. Log in if needed, then call start_capture.",
     inputSchema: {
-      url: z.string().url().describe("The URL of the web app to open"),
+      url: z.string().url().describe("Web app URL"),
     },
   },
   async ({ url }) => {
     const origin = await openSession(url);
     return {
-      content: [
-        {
-          type: "text",
-          text: `Browser opened at ${url}\nOrigin: ${origin}\n\nIf the app requires login, please log in now in the browser window.\nWhen ready, call start_capture to begin recording API traffic.`,
-        },
-      ],
+      content: [{ type: "text", text: `Browser opened. Origin: ${origin}` }],
     };
+  }
+);
+
+// ─── Tool: snapshot ───────────────────────────────────────────────────────────
+server.registerTool(
+  "snapshot",
+  {
+    description: "Get the current page URL and ARIA accessibility tree. Use this to understand page structure before clicking or filling.",
+    inputSchema: {},
+  },
+  async () => {
+    const snap = await getSnapshot();
+    return { content: [{ type: "text", text: snap }] };
+  }
+);
+
+// ─── Tool: navigate ───────────────────────────────────────────────────────────
+server.registerTool(
+  "navigate",
+  {
+    description: "Navigate the browser to a URL (absolute or relative to origin). Returns the final URL after navigation.",
+    inputSchema: {
+      url: z.string().describe("URL to navigate to"),
+    },
+  },
+  async ({ url }) => {
+    const finalUrl = await navigate(url);
+    return { content: [{ type: "text", text: `Navigated to ${finalUrl}` }] };
+  }
+);
+
+// ─── Tool: click ──────────────────────────────────────────────────────────────
+server.registerTool(
+  "click",
+  {
+    description: "Click an element. Selector supports CSS, text (text=Sign In), role (role=button[name='Submit']), label (label=Email), placeholder (placeholder=Search).",
+    inputSchema: {
+      selector: z.string().describe("Playwright locator string"),
+    },
+  },
+  async ({ selector }) => {
+    const url = await click(selector);
+    return { content: [{ type: "text", text: `Clicked. Current URL: ${url}` }] };
+  }
+);
+
+// ─── Tool: fill ───────────────────────────────────────────────────────────────
+server.registerTool(
+  "fill",
+  {
+    description: "Type a value into an input field. Selector supports CSS, label (label=Email), placeholder (placeholder=Search).",
+    inputSchema: {
+      selector: z.string().describe("Playwright locator string"),
+      value: z.string().describe("Value to type"),
+    },
+  },
+  async ({ selector, value }) => {
+    await fill(selector, value);
+    return { content: [{ type: "text", text: `Filled "${selector}" with value.` }] };
+  }
+);
+
+// ─── Tool: press ──────────────────────────────────────────────────────────────
+server.registerTool(
+  "press",
+  {
+    description: "Press a keyboard key (e.g. Enter, Tab, Escape, ArrowDown).",
+    inputSchema: {
+      key: z.string().describe("Key name (Enter, Tab, Escape, etc.)"),
+    },
+  },
+  async ({ key }) => {
+    await pressKey(key);
+    return { content: [{ type: "text", text: `Pressed ${key}.` }] };
   }
 );
 
@@ -37,19 +105,13 @@ server.registerTool(
 server.registerTool(
   "start_capture",
   {
-    description:
-      "Start intercepting all API (XHR/fetch) network requests in the open browser session. Use the app normally — browse, click, submit forms — and all API calls will be recorded.",
+    description: "Begin recording XHR/fetch API calls. Use the app normally, then call stop_capture.",
     inputSchema: {},
   },
   async () => {
     await startCapture();
     return {
-      content: [
-        {
-          type: "text",
-          text: "Capturing started. Use the app in the browser — navigate, click, submit forms.\nWhen done, call stop_capture to finish recording.",
-        },
-      ],
+      content: [{ type: "text", text: "Capturing started." }],
     };
   }
 );
@@ -58,22 +120,38 @@ server.registerTool(
 server.registerTool(
   "stop_capture",
   {
-    description: "Stop intercepting network requests and return a summary of captured endpoints.",
+    description: "Stop recording. Returns captured endpoint summary.",
     inputSchema: {},
   },
   async () => {
     const count = await stopCapture();
-    const summary = Array.from(state.endpoints.values())
-      .map((ep) => `  ${ep.method.padEnd(6)} ${ep.pathname}  (${ep.count}x, status ${ep.responseStatus})`)
+    const eps = Array.from(state.endpoints.values());
+    const shown = eps.slice(0, 20);
+    const summary = shown
+      .map((ep) => `${ep.method} ${ep.pathname} ${ep.responseStatus} (${ep.count}x)`)
       .join("\n");
+    const overflow = count > 20 ? `\n...and ${count - 20} more` : "";
 
     return {
-      content: [
-        {
-          type: "text",
-          text: `Capture stopped. Found ${count} unique endpoint(s):\n\n${summary || "  (none)"}`,
-        },
-      ],
+      content: [{ type: "text", text: `${count} endpoint(s):\n${summary || "(none)"}${overflow}` }],
+    };
+  }
+);
+
+// ─── Tool: list_operations ───────────────────────────────────────────────────
+server.registerTool(
+  "list_operations",
+  {
+    description: "Return captured endpoints as LLM-callable tool definitions (name, description, JSON-Schema inputs). Use these to know which observed operations can be invoked via replay_request.",
+    inputSchema: {},
+  },
+  async () => {
+    if (state.endpoints.size === 0) {
+      return { content: [{ type: "text", text: "No endpoints captured yet." }] };
+    }
+    const tools = buildToolDefinitions(state.endpoints);
+    return {
+      content: [{ type: "text", text: JSON.stringify(tools, null, 2) }],
     };
   }
 );
@@ -82,53 +160,29 @@ server.registerTool(
 server.registerTool(
   "export_spec",
   {
-    description:
-      "Export all captured API endpoints as an OpenAPI 3.0 JSON spec and curl command snippets. Optionally override the session token used in curl examples.",
+    description: "Write captured endpoints as OpenAPI 3.0 JSON to a file.",
     inputSchema: {
-      token: z
-        .string()
-        .optional()
-        .describe("Bearer token to inject into curl snippets (uses captured token if omitted)"),
-      output_path: z
-        .string()
-        .optional()
-        .describe("File path to write the OpenAPI JSON spec (e.g. ./api-spec.json)"),
+      output_path: z.string().describe("File path for the OpenAPI JSON (e.g. ./api-spec.json)"),
     },
   },
-  async ({ token, output_path }) => {
+  async ({ output_path }) => {
     if (state.endpoints.size === 0) {
-      return {
-        content: [{ type: "text", text: "No endpoints captured yet. Run start_capture first." }],
-      };
+      return { content: [{ type: "text", text: "No endpoints captured yet." }] };
     }
 
     const spec = buildOpenApiSpec(state.endpoints, state.targetOrigin);
-    const specJson = JSON.stringify(spec, null, 2);
+    const { writeFileSync } = await import("fs");
+    writeFileSync(output_path, JSON.stringify(spec), "utf-8");
 
-    const curlToken = token ?? findBearerToken();
-    const snippets = buildCurlSnippets(state.endpoints, curlToken ?? undefined);
-
-    if (output_path) {
-      const { writeFileSync } = await import("fs");
-      writeFileSync(output_path, specJson, "utf-8");
-    }
-
-    const curlSample = snippets.slice(0, 5).join("\n\n");
-    const more = snippets.length > 5 ? `\n\n... and ${snippets.length - 5} more endpoints` : "";
+    const eps = Array.from(state.endpoints.values());
+    const summary = eps
+      .slice(0, 20)
+      .map((ep) => `${ep.method} ${ep.pathname} ${ep.responseStatus}`)
+      .join("\n");
+    const overflow = eps.length > 20 ? `\n...and ${eps.length - 20} more` : "";
 
     return {
-      content: [
-        {
-          type: "text",
-          text:
-            `## OpenAPI Spec (${state.endpoints.size} endpoints)\n\n` +
-            (output_path ? `Spec written to: ${output_path}\n\n` : "") +
-            "```json\n" +
-            specJson +
-            "\n```\n\n" +
-            `## curl Snippets\n\n\`\`\`bash\n${curlSample}${more}\n\`\`\``,
-        },
-      ],
+      content: [{ type: "text", text: `Spec written to ${output_path} (${eps.length} endpoints):\n${summary}${overflow}` }],
     };
   }
 );
@@ -137,8 +191,7 @@ server.registerTool(
 server.registerTool(
   "get_session_token",
   {
-    description:
-      "Extract the session credentials from the current browser session: cookies, localStorage values, and any Bearer token found in captured requests. Use this to replay API calls without reopening the browser.",
+    description: "Extract Bearer token, cookies, and auth localStorage from the current session.",
     inputSchema: {},
   },
   async () => {
@@ -185,40 +238,25 @@ server.registerTool(
 server.registerTool(
   "replay_request",
   {
-    description:
-      "Replay a previously captured API request with an optional new Bearer token. Useful for verifying that an endpoint works headlessly after extracting your session token.",
+    description: "Replay a captured API request. Returns status and truncated response body.",
     inputSchema: {
       method: z.string().describe("HTTP method (GET, POST, etc.)"),
-      url: z.string().url().describe("Full URL to request"),
-      token: z.string().optional().describe("Bearer token for Authorization header"),
-      body: z.string().optional().describe("JSON body string for POST/PUT/PATCH"),
+      url: z.string().url().describe("Full URL"),
+      token: z.string().optional().describe("Bearer token"),
+      body: z.string().optional().describe("JSON body for POST/PUT/PATCH"),
     },
   },
   async ({ method, url, token, body }) => {
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (token) headers["Authorization"] = `Bearer ${token}`;
 
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: body ?? undefined,
-    });
+    const res = await fetch(url, { method, headers, body: body ?? undefined });
 
-    const text = await res.text();
-    let pretty: string;
-    try {
-      pretty = JSON.stringify(JSON.parse(text), null, 2);
-    } catch {
-      pretty = text;
-    }
+    const raw = await res.text();
+    const truncated = raw.length > 2000 ? raw.slice(0, 2000) + `\n...(${raw.length - 2000} chars truncated)` : raw;
 
     return {
-      content: [
-        {
-          type: "text",
-          text: `## ${method} ${url}\nStatus: ${res.status}\n\n\`\`\`json\n${pretty}\n\`\`\``,
-        },
-      ],
+      content: [{ type: "text", text: `${method} ${url}\nStatus: ${res.status}\n\n${truncated}` }],
     };
   }
 );
@@ -227,7 +265,7 @@ server.registerTool(
 server.registerTool(
   "close_session",
   {
-    description: "Close the browser window and end the Playwright session.",
+    description: "Close the browser session.",
     inputSchema: {},
   },
   async () => {
@@ -237,15 +275,6 @@ server.registerTool(
     };
   }
 );
-
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-function findBearerToken(): string | null {
-  for (const ep of state.endpoints.values()) {
-    const auth = ep.requestHeaders["authorization"] ?? ep.requestHeaders["Authorization"];
-    if (auth?.startsWith("Bearer ")) return auth.slice(7);
-  }
-  return null;
-}
 
 // ─── Start ────────────────────────────────────────────────────────────────────
 const transport = new StdioServerTransport();
